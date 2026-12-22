@@ -11,6 +11,8 @@ services:
       HOSTDECK_GELF_HOST: ${HOSTDECK_GELF_HOST:-}
       HOSTDECK_GELF_PORT: ${HOSTDECK_GELF_PORT:-12201}
       HOSTDECK_EXPORT_TOKEN: ${HOSTDECK_EXPORT_TOKEN:-}
+      # Антифлап fail-алертов: задержка публикации перехода в fail, секунд (0 — сразу)
+      HOSTDECK_FAIL_DELAY: ${HOSTDECK_FAIL_DELAY:-600}
       # Адрес обратного прокси, которому доверяем заголовки X-Forwarded-*
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
     volumes:

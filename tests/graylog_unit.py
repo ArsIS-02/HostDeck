@@ -9,6 +9,8 @@ os.environ["HOSTDECK_EXPORT_TOKEN"] = "s3cr3t"
 from app import db, gelf, main as m, netmap  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
+m.FAIL_ALERT_DELAY = 0  # антифлап отключаем: проверяем мгновенную публикацию (поведение по умолчанию до введения задержки)
+
 res = []
 def ok(c, msg):
     print(("PASS " if c else "FAIL ") + msg); res.append(bool(c))
@@ -55,6 +57,26 @@ x = [x for x in recv() if x.get("_hd_check") == "ssh_hardening"][0]
 ok(x["_hd_effective"] == "info" and x["level"] == 6, "лаборатория смягчает warn до info")
 m.record_history("h1", None, P(selinux="fail"), now)
 ok(not [x for x in recv(0.3) if x.get("_hd_event") == "check_changed"], "первый отчёт хоста событий не создаёт")
+
+# антифлап fail-алертов: задержка публикации, гашение пары «fail → восстановление»
+m.FAIL_ALERT_DELAY = 300
+t1 = time.time()
+m.record_history("h3", P(cups="ok"), P(cups="fail"), t1)
+ok(not [x for x in recv(0.3) if x.get("_hd_check") == "cups"], "антифлап: fail не публикуется сразу")
+m.record_history("h3", P(cups="fail"), P(cups="ok"), t1 + 30)
+ok(not [x for x in recv(0.3) if x.get("_hd_check") == "cups"], "антифлап: восстановление до публикации гасит пару")
+m.record_history("h3", P(cups="ok"), P(cups="fail"), t1 + 60)
+m.sweep_pending_fails(t1 + 60 + 299)
+ok(not [x for x in recv(0.3) if x.get("_hd_check") == "cups"], "антифлап: до истечения задержки не публикуется")
+m.sweep_pending_fails(t1 + 60 + 301)
+x = [x for x in recv(0.3) if x.get("_hd_check") == "cups" and x.get("_hd_to") == "fail"]
+ok(x and x[0]["level"] == 3 and x[0]["_hd_from"] == "ok", "антифлап: удержавшийся fail публикуется после задержки")
+m.sweep_pending_fails(t1 + 60 + 400)
+ok(not [y for y in recv(0.3) if y.get("_hd_check") == "cups"], "антифлап: повторной публикации нет")
+m.record_history("h3", P(cups="fail"), P(cups="ok"), t1 + 500)
+x = [y for y in recv(0.3) if y.get("_hd_check") == "cups" and y.get("_hd_to") == "ok"]
+ok(x and x[0]["_hd_recovered"] == "true", "антифлап: восстановление после публикации приходит как обычно")
+m.FAIL_ALERT_DELAY = 0
 
 db.audit("admin", "term-open", host="h1", detail="root")
 db.audit("guest", "login-failed", detail="198.51.100.7")

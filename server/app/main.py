@@ -4,9 +4,11 @@ import base64
 import hashlib
 import ipaddress
 import json
+import logging
 import re
 import os
 import secrets
+import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -20,6 +22,7 @@ from starlette.staticfiles import StaticFiles
 from . import db, gelf, host_maintenance, netmap
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
+log = logging.getLogger("hostdeck.main")
 AGENT_DIR = os.environ.get("HOSTDECK_AGENT_DIR", "/agents")   # сюда образ кладёт собранные агенты
 VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+){1,3}([-+][0-9A-Za-z.]+)?$")
 AGENT_FILE = re.compile(r"^hostdeck-agent-(darwin|linux)-(arm64|amd64)$")
@@ -421,7 +424,10 @@ POINT_EVERY = 6 * 3600       # точка индекса пишется при �
 
 def record_history(hid, old, new, now):
     """Сохраняет смены сырого статуса проверок (то, что сообщил агент, без учёта профиля и исключений).
-    Первый отчёт хоста и появление новой проверки (после обновления агента) сменой не считаются."""
+    Первый отчёт хоста и появление новой проверки (после обновления агента) сменой не считаются.
+    Антифлап: переход в fail публикуется в GELF не сразу, а после FAIL_ALERT_DELAY секунд,
+    если статус так и остался fail (см. sweep_pending_fails). Пара «fail → восстановление»
+    до публикации гасится целиком — кратковременный сбой не создаёт алертов вообще."""
     if not old:
         return
     prev = {c.get("id"): c for c in old.get("checks", []) if c.get("id")}
@@ -431,9 +437,20 @@ def record_history(hid, old, new, now):
         o = prev.get(cid)
         if not o or o.get("status") == st:
             continue
-        db.x("INSERT INTO history(host_id,ts,check_id,from_status,to_status,value,detail) VALUES(?,?,?,?,?,?,?)",
-             (hid, now, cid, o.get("status"), st, str(c.get("value") or "")[:60], str(c.get("detail") or "")[:200]))
-        changed.append((c, o.get("status")))
+        if st != "fail" and FAIL_ALERT_DELAY > 0:
+            # флап: неопубликованный fail этой проверки гасим вместе с текущим переходом
+            flap = db.q1("SELECT id FROM history WHERE host_id=? AND check_id=? AND to_status='fail' AND alerted=0 ORDER BY id DESC LIMIT 1",
+                         (hid, cid))
+            if flap:
+                db.x("UPDATE history SET alerted=1 WHERE id=?", (flap["id"],))
+                db.x("INSERT INTO history(host_id,ts,check_id,from_status,to_status,value,detail,alerted) VALUES(?,?,?,?,?,?,?,1)",
+                     (hid, now, cid, o.get("status"), st, str(c.get("value") or "")[:60], str(c.get("detail") or "")[:200]))
+                continue
+        pending = FAIL_ALERT_DELAY > 0 and st == "fail"
+        db.x("INSERT INTO history(host_id,ts,check_id,from_status,to_status,value,detail,alerted) VALUES(?,?,?,?,?,?,?,?)",
+             (hid, now, cid, o.get("status"), st, str(c.get("value") or "")[:60], str(c.get("detail") or "")[:200], 0 if pending else 1))
+        if not pending:
+            changed.append((c, o.get("status")))
     if changed and gelf.SENDER:
         row = db.q1("SELECT id,name,os,profile FROM hosts WHERE id=?", (hid,))
         if row:
@@ -443,6 +460,52 @@ def record_history(hid, old, new, now):
                 gelf.check_changed(dict(row), c, was, eff["status"], prof, eff.get("exception"))
     db.x("DELETE FROM history WHERE host_id=? AND (ts<? OR id NOT IN (SELECT id FROM history WHERE host_id=? ORDER BY id DESC LIMIT ?))",
          (hid, now - HISTORY_KEEP_DAYS * 86400, hid, HISTORY_MAX_ROWS))
+
+
+# задержка публикации fail-переходов, секунд (0 — публиковать сразу, как раньше)
+FAIL_ALERT_DELAY = int(os.environ.get("HOSTDECK_FAIL_DELAY") or 600)
+
+
+def sweep_pending_fails(now=None):
+    """Публикует отложенные fail-переходы, удержавшиеся дольше FAIL_ALERT_DELAY.
+    Переход, за который пришёл более новый статус, не публикуется (его пара погашена в record_history)."""
+    if not gelf.SENDER or FAIL_ALERT_DELAY <= 0:
+        return
+    now = now or time.time()
+    rows = db.q("SELECT id,host_id,ts,check_id,from_status,value,detail FROM history WHERE alerted=0 AND to_status='fail' AND ts<=?",
+                (now - FAIL_ALERT_DELAY,))
+    for r in rows:
+        newer = db.q1("SELECT id FROM history WHERE host_id=? AND check_id=? AND id>?", (r["host_id"], r["check_id"], r["id"]))
+        db.x("UPDATE history SET alerted=1 WHERE id=?", (r["id"],))
+        if newer:
+            continue
+        row = db.q1("SELECT id,name,os,profile FROM hosts WHERE id=?", (r["host_id"],))
+        if not row:
+            continue
+        prof, exc = host_profile(row), active_exceptions(r["host_id"], now)
+        check = {"id": r["check_id"], "status": "fail", "value": r["value"], "detail": r["detail"]}
+        eff = effective_checks([check], prof, exc)[0]
+        gelf.check_changed(dict(row), check, r["from_status"], eff["status"], prof, eff.get("exception"))
+
+
+def start_fail_sweeper():
+    """Фоновая публикация отложенных fail-переходов. Без GELF или при задержке 0 не стартует."""
+    if not gelf.SENDER or FAIL_ALERT_DELAY <= 0:
+        return None
+
+    def loop():
+        time.sleep(min(60, max(10, FAIL_ALERT_DELAY // 4)))
+        while True:
+            try:
+                sweep_pending_fails()
+            except Exception as e:  # noqa: BLE001 — джоба не должна умирать из-за одного прохода
+                log.warning("fail-sweeper: проход не удался: %s", e)
+            time.sleep(min(60, max(10, FAIL_ALERT_DELAY // 4)))
+
+    t = threading.Thread(target=loop, name="hostdeck-fail-sweeper", daemon=True)
+    t.start()
+    log.info("антифлап fail-алертов: задержка %d с", FAIL_ALERT_DELAY)
+    return t
 
 
 def record_index_point(hid, posture, now):
@@ -1770,6 +1833,7 @@ def heartbeat_stats():
 async def lifespan(app):
     janitor = asyncio.create_task(term_janitor())
     gelf.start_heartbeat(heartbeat_stats)
+    start_fail_sweeper()
     r = db.ensure_admin()
     if r == "no-admin":
         print("HostDeck: пользователей нет. Задайте HOSTDECK_ADMIN_PASSWORD и перезапустите, чтобы создать администратора.", flush=True)

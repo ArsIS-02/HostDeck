@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS exceptions(
   PRIMARY KEY(host_id, check_id));
 CREATE TABLE IF NOT EXISTS history(
   id INTEGER PRIMARY KEY, host_id TEXT NOT NULL, ts REAL NOT NULL, check_id TEXT NOT NULL,
-  from_status TEXT, to_status TEXT NOT NULL, value TEXT, detail TEXT);
+  from_status TEXT, to_status TEXT NOT NULL, value TEXT, detail TEXT,
+  alerted INTEGER NOT NULL DEFAULT 1);
 CREATE INDEX IF NOT EXISTS history_host ON history(host_id, ts);
 CREATE TABLE IF NOT EXISTS idx_points(
   host_id TEXT NOT NULL, ts REAL NOT NULL, idx INTEGER, worst TEXT);
@@ -69,6 +70,9 @@ def conn():
                              ("maintenance_until", "REAL"), ("maintenance_reason", "TEXT NOT NULL DEFAULT ''")):  # миграции существующих баз
                 if col not in cols:
                     _conn.execute(f"ALTER TABLE hosts ADD COLUMN {col} {typ}")
+            hcols = {r[1] for r in _conn.execute("PRAGMA table_info(history)")}
+            if "alerted" not in hcols:  # миграция: антифлап fail-алертов; старые строки — «обработанные»
+                _conn.execute("ALTER TABLE history ADD COLUMN alerted INTEGER NOT NULL DEFAULT 1")
         return _conn
 
 
